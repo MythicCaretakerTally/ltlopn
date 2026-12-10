@@ -1,0 +1,95 @@
+python-dotenv
+colorama
+psutil
+termcolor
+python-socketio
+waitress
+multiprocess
+# The RethinkDB driver is no longer a runtime dependency: nothing under
+# backend/ imports it. It stays installed because the one-way migration tool
+# (scripts/migrate_rethinkdb_to_postgres.py) reads the old database, and four
+# archived one-shots under backend/scripts/ are still imported by tests.
+# Remove this line once the cutover is done and those are retired.
+rethinkdb
+websocket-client
+docker
+pytz
+yfinance
+numpy
+pandas
+# Kalshi v2 intelligence: soccer team/player/xG/Elo/lineup data (FBref, Understat,
+# ClubElo, Sofascore). Optional at runtime — the data adapters lazy-import it and
+# degrade to sharp-only pricing if unavailable.
+soccerdata
+requests
+tqdm
+alpaca_trade_api
+# tensorflow-cpu has no linux_aarch64 / macOS arm64 wheels on PyPI, so
+# Docker builds on Apple Silicon fail to resolve it. Fall back to the
+# full tensorflow package on ARM — it runs CPU-only there anyway
+# (CUDA isn't supported on aarch64), so we get the same behaviour.
+tensorflow-cpu; platform_machine == "x86_64" or platform_machine == "AMD64"
+tensorflow; platform_machine == "aarch64" or platform_machine == "arm64"
+scikit-learn
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+# For MlNews FinBERT sentiment scoring:
+transformers>=4.30.0
+fastapi
+uvicorn[standard]
+bcrypt
+pyjwt
+discord.py>=2.7.1
+aiohttp>=3.13.5
+neo4j>=6.2.0
+sec-edgar-downloader>=5.1.0
+beautifulsoup4>=4.14.3
+# For SEC EDGAR supply chain NER and fuzzy matching:
+spacy>=3.0.0
+rapidfuzz>=3.14.5
+# After install, run: python -m spacy download en_core_web_lg
+lxml>=6.1.1
+TA-Lib
+# For Google News RSS fetching (graph nexus macro news):
+scrapling>=0.2.0
+feedparser>=6.0.12
+json-repair
+# TOON format: compact token-efficient encoding for LLM prompts (~40% fewer tokens vs JSON)
+toon-format
+# PydanticAI slim install with only the providers used here:
+# - Gemini via Google provider
+# - DeepSeek via OpenAI-compatible provider
+pydantic-ai-slim[google,openai,bedrock]==1.107.0
+# The OpenAI SDK comes in through pydantic-ai's [openai] extra, which leaves its
+# version open. Pinned to what production runs: on 2026-12-03 a rebuild pulled
+# 3.x (built on httpx2, not httpx) and every structured call failed until
+# llm_utils built its timeout for that library. Raise these on purpose, and run
+# tests/test_llm_openai_sdk_timeout.py when you do.
+openai==3.62.2
+httpx2==2.17.0
+# Live-mode trading (V32 Phase 5):
+# - alpaca-py: new TradingClient + TradingStream (supersedes alpaca_trade_api above for live order path)
+# - cryptography: Fernet-encrypted BrokerageAccounts credentials (secret_store.py)
+# - exchange_calendars: NYSE market calendar with holidays + early closes (live_calendar.py)
+alpaca-py>=0.43.4
+cryptography>=41.0.0
+# httpx[http2]: direct APNs sender (apns_sender.py) needs HTTP/2, which Apple's
+# push endpoint requires. PyJWT (above) signs the ES256 provider token.
+httpx[http2]>=0.27
+exchange_calendars>=4.13.2
+# Ollama provider — official Python SDK for local + remote + cloud Ollama
+# hosts. We use Client/AsyncClient + ResponseError; httpx is a transitive
+# dep and we catch its network exceptions directly in ollama_client.py.
+ollama>=0.4,<1
+# Amazon Bedrock provider — boto3 drives the Converse API (plain + tools) and
+# the control-plane bedrock client (discovery). The pydantic-ai bedrock extra
+# above also pulls boto3, but we pin an explicit floor because Bedrock API-key
+# (bearer-token) auth requires a recent botocore.
+boto3>=1.43.34
+# Postgres store (backend/db). The >=3.2.10 floor is the notifies() memory-leak
+# fix; watchers use notifies() exclusively. [pool] pulls psycopg_pool, which
+# pool.py needs; [binary] avoids needing libpq headers in the slim image.
+psycopg[binary,pool]>=3.2.10,<4
+# Test-only: the jsonb_deep_merge property test (backend/tests/dbcore) generates
+# 10k (base, patch) pairs and asserts the SQL and Python merges agree.
+hypothesis>=6.100

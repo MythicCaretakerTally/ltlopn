@@ -1,0 +1,121 @@
+<script setup>
+import { ref, computed } from 'vue'
+import VueApexCharts from 'vue3-apexcharts'
+
+// Live-reactive allocation donut. `allocations` are the FIXED coins as
+// [{ symbol, pct, color }] with pct in PERCENT (0-100); `dynamicPct` is the
+// auto-discovered remainder (0-100). Fixed coins take neutral steps (the
+// caller's colours); the Dynamic slice is the darkest, muted step. The center label
+// tracks the hovered slice (defaults to the Dynamic total).
+const props = defineProps({
+  allocations: { type: Array, default: () => [] }, // [{ symbol, pct, color }]
+  dynamicPct: { type: Number, default: 100 },
+  size: { type: Number, default: 240 }, // outer diameter in px (chart scales to fit)
+})
+
+const DYNAMIC_COLOR = '#333336'
+const hovered = ref(null) // slice index, or null (→ show Dynamic in center)
+
+// ── Slice model (fixed coins with pct>0, then the Dynamic remainder) ──────────
+const slices = computed(() => {
+  const out = props.allocations
+    .filter((a) => Number(a.pct) > 0)
+    .map((a) => ({ label: a.symbol, value: Number(a.pct), color: a.color || '#a1a1aa', dynamic: false }))
+  const dyn = Number(props.dynamicPct) || 0
+  if (dyn > 0) out.push({ label: 'Dynamic', value: dyn, color: DYNAMIC_COLOR, dynamic: true })
+  return out
+})
+
+const hasData = computed(() => slices.value.length > 0)
+const series = computed(() => slices.value.map((s) => Math.max(0, s.value)))
+
+const colors = computed(() => slices.value.map((s) => s.color))
+
+// Hover handlers are stable so recomputing options isn't needed on hover — the
+// center overlay reads `hovered` directly.
+const onEnter = (_e, _ctx, cfg) => { hovered.value = cfg?.dataPointIndex ?? null }
+const onLeave = () => { hovered.value = null }
+
+const chartOptions = computed(() => ({
+  chart: {
+    type: 'donut',
+    background: 'transparent',
+    fontFamily: 'Inter, sans-serif',
+    toolbar: { show: false },
+    animations: { enabled: true, speed: 320, animateGradually: { enabled: false } },
+    events: { dataPointMouseEnter: onEnter, dataPointMouseLeave: onLeave },
+  },
+  theme: { mode: 'dark' },
+  labels: slices.value.map((s) => s.label),
+  colors: colors.value,
+  stroke: { width: 2, colors: ['#161617'] },
+  dataLabels: { enabled: false },
+  legend: { show: false },
+  fill: { type: 'solid', opacity: 1 },
+  plotOptions: {
+    pie: {
+      expandOnClick: false,
+      donut: { size: '72%', labels: { show: false } },
+    },
+  },
+  states: {
+    hover: { filter: { type: 'lighten', value: 0.06 } },
+    active: { filter: { type: 'none' } },
+  },
+  tooltip: {
+    theme: 'dark',
+    y: { formatter: (v) => `${Number(v).toFixed(0)}%` },
+  },
+}))
+
+// ── Center overlay (follows the hovered slice; defaults to the DOMINANT slice,
+//    i.e. the largest weight — so a 100%-BTC book shows "100% BTC", not 0%). ────
+const dominant = computed(() => {
+  if (!slices.value.length) return null
+  return slices.value.reduce((a, b) => (b.value > a.value ? b : a), slices.value[0])
+})
+const centerSlice = computed(() => {
+  const i = hovered.value
+  return (i != null && slices.value[i]) ? slices.value[i] : dominant.value
+})
+const centerBig = computed(() => centerSlice.value ? `${Math.round(centerSlice.value.value)}%` : '0%')
+const centerLabel = computed(() => centerSlice.value ? centerSlice.value.label : 'Dynamic')
+const centerSub = computed(() => {
+  const s = centerSlice.value
+  if (!s) return 'auto-discovered'
+  return s.dynamic ? 'auto-discovered' : 'fixed weight'
+})
+</script>
+
+<template>
+  <div class="flex flex-col items-center">
+    <div class="relative" :style="{ width: size + 'px', height: size + 'px' }">
+      <VueApexCharts
+        v-if="hasData"
+        type="donut"
+        :width="size"
+        :height="size"
+        :options="chartOptions"
+        :series="series"
+      />
+      <div v-else class="w-full h-full rounded-full border border-dashed border-white/[0.08] flex items-center justify-center"></div>
+
+      <!-- Center label -->
+      <div class="absolute inset-0 flex flex-col items-center justify-center pointer-events-none">
+        <div class="font-medium leading-none tabular-nums text-slate-100" :style="{ fontSize: Math.round(size * 0.13) + 'px' }">
+          {{ centerBig }}
+        </div>
+        <div class="text-slate-300 mt-1.5" :style="{ fontSize: Math.max(11, Math.round(size * 0.05)) + 'px' }">{{ centerLabel }}</div>
+        <div class="text-slate-500 mt-0.5" :style="{ fontSize: Math.max(11, Math.round(size * 0.046)) + 'px' }">{{ centerSub }}</div>
+      </div>
+    </div>
+
+    <!-- Legend -->
+    <div class="flex flex-wrap gap-x-4 gap-y-1.5 justify-center mt-4">
+      <span v-for="s in slices" :key="s.label" class="inline-flex items-center gap-1.5 text-xs text-slate-300">
+        <span class="size-2 rounded-sm" :style="{ background: s.color }"></span>
+        {{ s.label }} <span class="text-slate-500 tabular-nums">{{ Math.round(s.value) }}%</span>
+      </span>
+    </div>
+  </div>
+</template>

@@ -1,0 +1,707 @@
+# free signals: https://194-242-56-10.sslip.io/m/gh
+# Single backend image; each service runs a different command (server, priceService, discoverService, api).
+# Only "backend" builds the image; other services reuse it (saves space).
+# Ports and API URL: set API_PORT and API_URL in .env; they are used by the api service.
+services:
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+      args:
+        # Baked into the JS bundle at build time — set VITE_API_URL in .env.
+        # Empty default = JS uses /api and the frontend container's nginx
+        # proxies it to the api service. Override only when serving the
+        # frontend from a different host than the API.
+        - VITE_API_URL=${VITE_API_URL:-}
+        # VITE_PREVIEW_MODE=true builds a landing-only bundle (no portal,
+        # GitHub CTA in place of auth). Empty/unset = full portal.
+        - VITE_PREVIEW_MODE=${VITE_PREVIEW_MODE:-}
+    # Pin the image tag like every other service. WITHOUT this, Compose derives
+    # the tag from the PROJECT NAME, which under Dokploy is a generated slug
+    # (`intellistockv4-fullstack-nnhtty-frontend`). When that slug changes the
+    # build succeeds but `up` cannot resolve the tag:
+    #
+    #   Container intellistock-frontend Error response from daemon:
+    #   No such image: intellistockv4-fullstack-nnhtty-frontend:latest
+    #
+    # That failure is worse than it looks: it aborts the deploy AFTER Compose has
+    # already renamed the backend services for recreation, stranding them as
+    # `<short-id>_intellistock-backend` etc. The next deploy then just STARTS the
+    # strays instead of recreating them, so new images silently never go live.
+    image: intellistock-frontend
+    container_name: intellistock-frontend
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    environment:
+      # nginx proxy fallback: if JS uses /api (VITE_API_URL not set), nginx routes here
+      - API_URL=${API_URL:-http://intellistock-api:${API_PORT:-8011}}
+      # Extra origins added to the CSP ``connect-src`` directive. REQUIRED
+      # when the frontend bundle was built with ``VITE_API_URL=https://api.example.com``
+      # so the page can actually fetch from that host — otherwise iOS Safari
+      # (and any standards-compliant browser) blocks every API call as a
+      # CSP violation and surfaces it as ``Load failed``. Space-separated
+      # list of origins, e.g.
+      # CSP_CONNECT_SRC_EXTRA="https://api.example.com wss://api.example.com"
+      - CSP_CONNECT_SRC_EXTRA=${CSP_CONNECT_SRC_EXTRA:-}
+    restart: unless-stopped
+    depends_on:
+      - api
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+      args:
+        # Code-version stamp for backtest provenance (see broker.py
+        # _code_version_stamp). Empty is fine -- broker.py falls back to a
+        # content fingerprint so the stamp is never blank.
+        - GIT_COMMIT_SHA=${GIT_COMMIT_SHA:-}
+        # Build the claude CLI into the image by default. Set to 0 to skip
+        # (smaller image; only relevant if you'll never use the "claude-cli"
+        # LLM provider).
+        - INSTALL_CLAUDE_CLI=${INSTALL_CLAUDE_CLI:-1}
+        # Build the codex CLI into the image by default. Set to 0 to skip
+        # (smaller image; only relevant if you'll never use the "codex-cli"
+        # LLM provider). Device-code OAuth login happens from the web UI.
+        - INSTALL_CODEX_CLI=${INSTALL_CODEX_CLI:-1}
+    image: intellistock-backend
+    container_name: intellistock-backend
+    command: ["python", "server.py"]
+    ports:
+      - "5000:5000"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - nexus_cache:/app/.cache
+      - discover_stocks_data:/app/discoverStocks
+      - backtest_logs:/app/backtest_logs
+      - nexus_graph_logs:/app/nexus_graph_logs
+      - live_trading_logs:/app/live_trading_logs
+      # Mount the host's ~/.claude so the in-container claude CLI shares
+      # the operator's login. Override CLAUDE_HOST_HOME in .env if your
+      # auth state lives elsewhere. If the path doesn't exist on the host
+      # Docker creates an empty dir; claude will report "Not logged in"
+      # via the /models/{id}/test-cli endpoint until you log in on the host.
+      - ${CLAUDE_HOST_HOME:-~/.claude}:/root/.claude:ro
+      # CC also reads ``~/.claude.json`` (the sibling config file — distinct
+      # from the .claude/ directory). In MCP mode CC treats this as a hard
+      # auth requirement: missing it ⇒ "Claude Code is not logged in" even
+      # though credentials in .claude/ are intact. Bind-mounting it makes
+      # the container see the same auth state as the host. Override
+      # CLAUDE_HOST_CONFIG if your config lives elsewhere.
+      - ${CLAUDE_HOST_CONFIG:-~/.claude.json}:/root/.claude.json:ro
+      # codex-cli OAuth tokens live in /root/.codex/auth.json. Mount a
+      # named volume (RW) so the device-code login the operator runs
+      # from the Models UI persists across container restarts AND is
+      # shared with the api service that owns the /codex/login endpoints.
+      - codex_auth:/root/.codex
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        # service_started is not enough: postgres runs initdb on
+        # first boot, and every service raced it with a bare
+        # depends_on, logging connection-refused until it caught up.
+        condition: service_healthy
+      rethinkdb:
+        condition: service_started
+      neo4j:
+        condition: service_started
+    env_file:
+      - .env
+    environment:
+      - TERM=dumb
+      - RETHINKDB_HOST=rethinkdb
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-IntelliStock}
+      - POSTGRES_USER=${POSTGRES_USER:-intellistock}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-}
+      - RETHINKDB_PORT=28015
+      - NEO4J_URI=bolt://neo4j:7687
+      - NEO4J_USER=neo4j
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env (run install.sh/install.ps1 to auto-generate)}
+      - SOCKET_CONTROL_MASTER_KEY=${SOCKET_CONTROL_MASTER_KEY:?Set SOCKET_CONTROL_MASTER_KEY in .env (run install.sh/install.ps1 to auto-generate)}
+      - DOCKER_INSTANCE_IMAGE=intellistock-backend
+      # Inactive-by-default release posture. An operator must separately set
+      # this true before an equities runCommand can create a worker.
+      - EQUITIES_INSTANCE_AUTOSTART_ALLOWED=${EQUITIES_INSTANCE_AUTOSTART_ALLOWED:-false}
+      # Evidence capture is opt-in and never starts an equities worker.
+      - PIT_CAPTURE_ENABLED=${PIT_CAPTURE_ENABLED:-0}
+      - INSTANCE_RETHINKDB_HOST=rethinkdb
+      - INSTANCE_POSTGRES_HOST=postgres
+      - INSTANCE_SERVER_URL=http://intellistock-backend:5000
+      - INSTANCE_DOCKER_NETWORK=intellistockv4_default
+      - GRAPH_NEXUS_CACHE_DIR=/app/.cache
+      - NEXUS_GRAPH_LOG_VOLUME=nexus_graph_logs
+      - NEXUS_GRAPH_LOG_DIR=/app/nexus_graph_logs
+      - LIVE_TRADING_LOG_VOLUME=live_trading_logs
+      - LIVE_TRADING_LOG_DIR=/app/live_trading_logs
+      - NEXUS_CACHE_VOLUME_NAME=${NEXUS_CACHE_VOLUME_NAME:-intellistock_graph_nexus_cache}
+      - PHASE7_HOLDS_WRITE_BATCH_SIZE=${PHASE7_HOLDS_WRITE_BATCH_SIZE:-1000}
+      - PHASE7_CLOSE_INTERVAL_BATCH_SIZE=${PHASE7_CLOSE_INTERVAL_BATCH_SIZE:-500}
+      - PHASE7_HOLDS_INTERVAL_SYNC_BATCH_SIZE=${PHASE7_HOLDS_INTERVAL_SYNC_BATCH_SIZE:-1000}
+      - PHASE7_INFLATION_FIX_BATCH_SIZE=${PHASE7_INFLATION_FIX_BATCH_SIZE:-5000}
+      - PHASE7_INFLATION_FIX_MIN_BATCH_SIZE=${PHASE7_INFLATION_FIX_MIN_BATCH_SIZE:-500}
+      - USASPENDING_WINDOW_DAYS=${USASPENDING_WINDOW_DAYS:-90}
+      - USASPENDING_FAILURE_BURST_THRESHOLD=${USASPENDING_FAILURE_BURST_THRESHOLD:-3}
+      - USASPENDING_FAILURE_BURST_WINDOW_SECONDS=${USASPENDING_FAILURE_BURST_WINDOW_SECONDS:-180}
+      - USASPENDING_FAILURE_BURST_COOLDOWN_SECONDS=${USASPENDING_FAILURE_BURST_COOLDOWN_SECONDS:-60}
+      - USASPENDING_FAILURE_BURST_MAX_COOLDOWN_SECONDS=${USASPENDING_FAILURE_BURST_MAX_COOLDOWN_SECONDS:-180}
+      - USASPENDING_DEGRADED_BREAK_EVERY=${USASPENDING_DEGRADED_BREAK_EVERY:-1000}
+      - USASPENDING_DEGRADED_BREAK_SECONDS=${USASPENDING_DEGRADED_BREAK_SECONDS:-15}
+      - USASPENDING_DEGRADED_MODE_SECONDS=${USASPENDING_DEGRADED_MODE_SECONDS:-600}
+      # HOST-side path to ~/.claude — forwarded into spawned containers
+      # (instance brokers, AI agent, daily digest, discover engine, graph
+      # nexus). See server.py::_claude_home_mount.
+      - CLAUDE_HOST_HOME=${CLAUDE_HOST_HOME:-}
+      # HOST-side path to ~/.claude.json — sibling of .claude/, required
+      # by CC's MCP mode. Forwarded alongside CLAUDE_HOST_HOME into
+      # spawned containers.
+      - CLAUDE_HOST_CONFIG=${CLAUDE_HOST_CONFIG:-}
+      # Drop privileges to this user when spawning ``claude``. CC refuses
+      # to bypass permissions when running as root, and our Python server
+      # process runs as root. Defaults to the ``claudeuser`` (UID 1000)
+      # the Dockerfile creates. Set to empty to disable (then operator
+      # is expected to run the whole service as non-root).
+      - CLAUDE_CLI_RUNTIME_USER=${CLAUDE_CLI_RUNTIME_USER:-claudeuser}
+
+  api:
+    image: intellistock-backend
+    container_name: intellistock-api
+    command: ["python", "api/main.py"]
+    ports:
+      - "${API_PORT:-8011}:${API_PORT:-8011}"
+    volumes:
+      - nexus_cache:/app/.cache
+      - backtest_logs:/app/backtest_logs
+      - nexus_graph_logs:/app/nexus_graph_logs
+      - live_trading_logs:/app/live_trading_logs
+      # 2026-09-11: the readiness-waiver route binds the operator's report to
+      # the deployed image digest, which only the Docker daemon can answer.
+      # Read-only socket, same daemon the backend service already uses.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Share the host's claude login (used by the chatbot when a user
+      # picks a "claude-cli" model). See backend service notes above.
+      - ${CLAUDE_HOST_HOME:-~/.claude}:/root/.claude:ro
+      - ${CLAUDE_HOST_CONFIG:-~/.claude.json}:/root/.claude.json:ro
+      # codex-cli OAuth tokens. The /codex/login endpoints live on the
+      # api service, so this volume MUST be mounted RW here. The backend
+      # service mounts the same named volume so strategies see the same
+      # auth state without a re-login.
+      - codex_auth:/root/.codex
+      # iOS over-the-air updates (api/app_updates.py): the current and the
+      # previous .ipa plus their index, kept across redeploys.
+      - app_updates:/app/app_updates
+      # The MCP server's two secrets when .env does not set them: the api
+      # generates MCP_SERVICE_TOKEN and MCP_TOTP_ENC_KEY here the first time
+      # MCP is turned on in the app (backend/mcp_settings.py); the mcp service
+      # reads them read-only. Never in Postgres, never returned by a route.
+      - mcp_secrets:/app/mcp_secrets
+    env_file:
+      - .env
+    environment:
+      - RETHINKDB_HOST=rethinkdb
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-IntelliStock}
+      - POSTGRES_USER=${POSTGRES_USER:-intellistock}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-}
+      - RETHINKDB_PORT=28015
+      - API_HOST=0.0.0.0
+      # Reverse proxies whose X-Forwarded-For the API trusts; set to Traefik's
+      # address or the dokploy-network subnet (docs/runbooks/users-and-login.md).
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1}
+      - APP_UPDATES_DIR=/app/app_updates
+      - MCP_SECRETS_DIR=/app/mcp_secrets
+      # Optional: the https origin install links point at. Unset, the API uses
+      # the https origin the app called it on (the proxy's X-Forwarded-*).
+      - APP_UPDATES_PUBLIC_URL=${APP_UPDATES_PUBLIC_URL:-}
+      - NEO4J_URI=bolt://neo4j:7687
+      - NEO4J_USER=neo4j
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env (run install.sh/install.ps1 to auto-generate)}
+      - GRAPH_NEXUS_CACHE_DIR=/app/.cache
+      - NEXUS_CACHE_VOLUME_NAME=${NEXUS_CACHE_VOLUME_NAME:-intellistock_graph_nexus_cache}
+      - NEXUS_GRAPH_LOG_DIR=/app/nexus_graph_logs
+      - LIVE_TRADING_LOG_DIR=/app/live_trading_logs
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        # service_started is not enough: postgres runs initdb on
+        # first boot, and every service raced it with a bare
+        # depends_on, logging connection-refused until it caught up.
+        condition: service_healthy
+      rethinkdb:
+        condition: service_started
+      neo4j:
+        condition: service_started
+    # default stays listed: declaring networks drops the implicit one, which
+    # Postgres and every other service are on. mcp_net is how the MCP server
+    # reaches the api's private MCP port.
+    networks:
+      - default
+      - mcp_net
+
+  mcp:
+    # MCP server for AI apps (Claude Code, Codex, Jarvis, ...; backend/mcp_server): its own
+    # OAuth sign-in in front of the api's private MCP port. Reachable only on
+    # 127.0.0.1:8090, which a reverse proxy on the host fronts: tailscale serve, or for
+    # a public address cloudflared, Caddy or nginx (docs/runbooks/mcp-public-exposure.md,
+    # deploy/mcp-public/). No Traefik labels here; deploy/mcp-public has an override.
+    # No env_file either, so none of the stack's other secrets reach it, and no
+    # docker.sock. Until its settings are complete it idles: /healthz answers and
+    # everything else is 503. One uvicorn worker, by design (see __main__.py).
+    # Outbound it is NOT confined to the api: see RESIDUAL RISK on mcp_net below.
+    # Admin CLI: docker exec -it intellistock-mcp python -m mcp_server.admin <command>
+    build:
+      context: ./backend/mcp_server
+      dockerfile: Dockerfile
+    # Pinned tag, for the Dokploy project-slug reason given on the frontend service.
+    image: intellistock-mcp
+    container_name: intellistock-mcp
+    restart: unless-stopped
+    depends_on:
+      - api
+    # Pinned: the api's MCP port admits this one address (MCP_ALLOWED_CIDR,
+    # default 172.31.250.10/32). Change both together.
+    networks:
+      mcp_net:
+        ipv4_address: 172.31.250.10
+    ports:
+      - "127.0.0.1:8090:8090"
+    volumes:
+      # The auth store (mcp_auth.sqlite3): users, passkeys, sessions, signing keys.
+      - mcp_data:/data
+      # The secrets the api generated when .env sets none (read-only here).
+      - mcp_secrets:/secrets:ro
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - "no-new-privileges:true"
+    environment:
+      - MCP_API_BASE=${MCP_API_BASE:-http://api:8012}
+      - MCP_SERVICE_TOKEN=${MCP_SERVICE_TOKEN:-}
+      - MCP_PUBLIC_BASE=${MCP_PUBLIC_BASE:-}
+      - MCP_RP_ID=${MCP_RP_ID:-}
+      - MCP_DATA_DIR=/data
+      - MCP_JARVIS_CLIENT_ID=${MCP_JARVIS_CLIENT_ID:-jarvis}
+      - MCP_JARVIS_REDIRECT_URI=${MCP_JARVIS_REDIRECT_URI:-}
+      - MCP_TOTP_ENC_KEY=${MCP_TOTP_ENC_KEY:-}
+      - MCP_EXTRA_ALLOWED_HOSTS=${MCP_EXTRA_ALLOWED_HOSTS:-}
+      # Public exposure: fallbacks only; a value saved in the app's MCP settings wins.
+      - MCP_EXPOSURE=${MCP_EXPOSURE:-auto}
+      - MCP_TRUSTED_PROXIES=${MCP_TRUSTED_PROXIES:-}
+      - MCP_CLIENT_IP_HEADER=${MCP_CLIENT_IP_HEADER:-}
+      - MCP_TOTP_FALLBACK=${MCP_TOTP_FALLBACK:-false}
+      - MCP_SESSION_IDLE_DAYS=${MCP_SESSION_IDLE_DAYS:-14}
+      - MCP_SESSION_MAX_DAYS=${MCP_SESSION_MAX_DAYS:-30}
+      - MCP_LOG_LEVEL=${MCP_LOG_LEVEL:-info}
+      - MCP_SECRETS_DIR=/secrets
+    deploy:
+      resources:
+        limits:
+          cpus: "0.5"
+          memory: 256M
+    # Lose this before the live broker under memory pressure.
+    oom_score_adj: 1000
+
+  price-service:
+    image: intellistock-backend
+    container_name: intellistock-price-service
+    command: ["python", "engines/price_engine.py"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        # service_started is not enough: postgres runs initdb on
+        # first boot, and every service raced it with a bare
+        # depends_on, logging connection-refused until it caught up.
+        condition: service_healthy
+      rethinkdb:
+        condition: service_started
+    environment:
+      - RETHINKDB_HOST=rethinkdb
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-IntelliStock}
+      - POSTGRES_USER=${POSTGRES_USER:-intellistock}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-}
+      - RETHINKDB_PORT=28015
+
+  backtest-engine:
+    image: intellistock-backend
+    container_name: intellistock-backtest-engine
+    command: ["python", "engines/backtest_engine.py"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        # service_started is not enough: postgres runs initdb on
+        # first boot, and every service raced it with a bare
+        # depends_on, logging connection-refused until it caught up.
+        condition: service_healthy
+      rethinkdb:
+        condition: service_started
+      neo4j:
+        condition: service_started
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - backtest_logs:/app/backtest_logs
+      # Share the host's claude login so strategies (graph_nexus, earnings,
+      # ml_news, ai_trading_decision) that select a claude-cli model can
+      # reach the operator's Pro/Max subscription. See backend notes above.
+      - ${CLAUDE_HOST_HOME:-~/.claude}:/root/.claude:ro
+      - ${CLAUDE_HOST_CONFIG:-~/.claude.json}:/root/.claude.json:ro
+      # codex-cli OAuth state — same named volume the api+backend use so
+      # backtests run with whatever credentials the operator established
+      # via the Models UI device-code login.
+      - codex_auth:/root/.codex
+    # R19 (2026-04-25): backtest-engine spawns ephemeral broker containers and
+    # must forward INTELLISTOCK_CRED_KEY into them so the broker can decrypt
+    # Fernet-encrypted BrokerageAccounts rows. Without env_file the engine's
+    # own os.environ is missing the cred key — every spawned broker hits 401
+    # because data_brokerage decrypt fails silently and falls back to paper.
+    env_file:
+      - .env
+    environment:
+      - RETHINKDB_HOST=rethinkdb
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-IntelliStock}
+      - POSTGRES_USER=${POSTGRES_USER:-intellistock}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-}
+      - RETHINKDB_PORT=28015
+      - NEO4J_URI=bolt://neo4j:7687
+      - NEO4J_USER=neo4j
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env (run install.sh/install.ps1 to auto-generate)}
+      - DOCKER_INSTANCE_IMAGE=intellistock-backend
+      - INSTANCE_RETHINKDB_HOST=rethinkdb
+      - INSTANCE_POSTGRES_HOST=postgres
+      - INSTANCE_DOCKER_NETWORK=intellistockv4_default
+      - BACKTEST_LOG_VOLUME=backtest_logs
+      - BACKTEST_LOG_DIR=/app/backtest_logs
+      # Determinism: the spawned broker relies on PYTHONHASHSEED for stable set
+      # iteration during stock discovery (the engine forwards it; it must be set
+      # before the interpreter starts). Default 0 for reproducible backtests.
+      - PYTHONHASHSEED=${PYTHONHASHSEED:-0}
+      # BACKTEST_SEED completes the pair. Without it derive_backtest_seed falls
+      # back to sha256("<backtest_row_id>|<universe>"), so EVERY run draws a
+      # different seed purely because it has a different row id — two runs of an
+      # identical config cannot reproduce. Measured: bt 820236 and bt 718249,
+      # same window/instance/cash, finished with ZERO position names in common.
+      #
+      # It also costs real money. Discovery diverges, so the candidate set
+      # differs, so the active-event maintenance cache — keyed on
+      # (scope, date) but VALIDATED on a fingerprint of its inputs — misses on
+      # essentially every call: 42 invocations, 42 LLM batches, 0 cache hits in
+      # bt 718249, $1.47 of a $3.43 run.
+      #
+      # .env.example has documented BACKTEST_SEED=42 all along; nothing ever
+      # passed it through. Defaulted here so reproducibility is the out-of-box
+      # behaviour, and still overridable per deployment when a replicate needs
+      # a deliberately different draw.
+      - BACKTEST_SEED=${BACKTEST_SEED:-42}
+      # R19: explicit passthrough as belt-and-suspenders against env_file
+      # not being populated by the orchestrator (e.g. Dockploy may render
+      # service env separately from the project .env file).
+      - INTELLISTOCK_CRED_KEY=${INTELLISTOCK_CRED_KEY:-}
+      - ALLOW_LEGACY_ENV_CREDS=${ALLOW_LEGACY_ENV_CREDS:-}
+      # HOST-side path to ~/.claude — forwarded into spawned ephemeral
+      # broker containers (see backtest_engine.py) so claude-cli strategy
+      # calls can reach the operator's logged-in subscription.
+      - CLAUDE_HOST_HOME=${CLAUDE_HOST_HOME:-}
+      # HOST-side path to ~/.claude.json — sibling config file CC needs
+      # in MCP mode. Forwarded alongside CLAUDE_HOST_HOME.
+      - CLAUDE_HOST_CONFIG=${CLAUDE_HOST_CONFIG:-}
+      # Drop privileges to this user when spawning ``claude``. CC refuses
+      # to bypass permissions when running as root, and our Python server
+      # process runs as root. Defaults to the ``claudeuser`` (UID 1000)
+      # the Dockerfile creates. Set to empty to disable (then operator
+      # is expected to run the whole service as non-root).
+      - CLAUDE_CLI_RUNTIME_USER=${CLAUDE_CLI_RUNTIME_USER:-claudeuser}
+
+  # AI backtesting agent is NOT started here. The backend (server.py) starts and stops it via the Docker API
+  # when AgentControl.running is set to true/false (e.g. via API or CLI "agent start" / "agent stop").
+
+  # Daily digest engine is NOT started here. The backend (server.py) starts and stops it via the Docker API
+  # when DigestControl.running is set to true/false (e.g. via CLI "digest start" / "digest stop").
+
+  # Discover engine is NOT started here. The backend (server.py) starts and stops it via the Docker API
+  # when EngineControl.discover_engine.running is set to true/false (e.g. via dashboard or API).
+
+  discord-bot:
+    image: intellistock-backend
+    container_name: intellistock-discord-bot
+    command: ["python", "engines/discord_bot.py"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        # service_started is not enough: postgres runs initdb on
+        # first boot, and every service raced it with a bare
+        # depends_on, logging connection-refused until it caught up.
+        condition: service_healthy
+      rethinkdb:
+        condition: service_started
+      neo4j:
+        condition: service_started
+    ports:
+      - "${DISCORD_BOT_HTTP_PORT:-8050}:8050"   # HTTP API for other services to send messages
+    env_file:
+      - .env
+    environment:
+      - RETHINKDB_HOST=rethinkdb
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-IntelliStock}
+      - POSTGRES_USER=${POSTGRES_USER:-intellistock}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-}
+      - RETHINKDB_PORT=28015
+      - NEO4J_URI=bolt://neo4j:7687
+      - NEO4J_USER=neo4j
+      - NEO4J_PASSWORD=${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env (run install.sh/install.ps1 to auto-generate)}
+      - DISCORD_BOT_TOKEN=${DISCORD_BOT_TOKEN}
+      - DISCORD_BOT_HTTP_PORT=8050
+      - DISCORD_BOT_API_KEY=${DISCORD_BOT_API_KEY:-}
+
+  neo4j:
+    image: neo4j:5.15.0
+    container_name: intellistock-neo4j
+    # Default user (neo4j) is created on first container startup when NEO4J_AUTH is set.
+    # NEO4J_PASSWORD must be set in .env (install.sh/install.ps1 auto-generate one).
+    # The compose file refuses to render with the legacy literal default.
+    # Host loopback by default (MCP security review finding S-12): the stack's
+    # services use bolt://neo4j:7687 on the Docker network; another machine
+    # uses an SSH tunnel. NEO4J_BIND_ADDR overrides it, re-opening S-12.
+    ports:
+      - "${NEO4J_BIND_ADDR:-127.0.0.1}:7474:7474"   # HTTP (browser)
+      - "${NEO4J_BIND_ADDR:-127.0.0.1}:7687:7687"   # Bolt (drivers)
+    environment:
+      - NEO4J_AUTH=neo4j/${NEO4J_PASSWORD:?Set NEO4J_PASSWORD in .env (run install.sh/install.ps1 to auto-generate)}
+      - NEO4J_PLUGINS=["apoc"]
+      - NEO4J_server_memory_heap_initial__size=${NEO4J_HEAP_INITIAL_SIZE:-4G}
+      - NEO4J_server_memory_heap_max__size=${NEO4J_HEAP_MAX_SIZE:-4G}
+      - NEO4J_dbms_memory_transaction_total_max=${NEO4J_DBMS_MEMORY_TRANSACTION_TOTAL_MAX:-3G}
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs   # prevents anonymous volume for logs (debug.log, neo4j.log, etc.)
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://localhost:7474 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+
+  # Graph Nexus is no longer a separate service. The server (backend) starts/stops it via NexusControl in RethinkDB.
+  # Use CLI: nexus start | nexus stop | nexus status. Or API: GET/POST /nexus/control, GET /nexus/status. Or Discord: !nexus start|stop|status.
+
+  f14-mirror:
+    # Forward-test paper mirror (backend/forward_mirror.py): runs the frozen
+    # F14_F rule for the "TMasters Swing" paper account, never any other.
+    # Since 2026-11-11 it only publishes the daily signal; the f14-paper
+    # instance's strategy_f14 lane places the orders (see F14_MIRROR_ROLE).
+    # It refuses to trade unless every file in the read-only frozen dir matches
+    # FROZEN.md's SHA-256 block and repro_check.py PASSes in this image.
+    # Off switch: F14_MIRROR_ENABLED=0. Runbook: docs/runbooks/f14-paper-mirror.md
+    image: intellistock-backend
+    container_name: intellistock-f14-mirror
+    command: ["python", "forward_mirror.py"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./research/forward-test-2026-11:/frozen:ro
+      - f14_mirror_data:/data
+    env_file:
+      - .env
+    environment:
+      - RETHINKDB_HOST=rethinkdb
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-IntelliStock}
+      - POSTGRES_USER=${POSTGRES_USER:-intellistock}
+      - RETHINKDB_PORT=28015
+      - F14_MIRROR_ENABLED=${F14_MIRROR_ENABLED:-1}
+      - F14_MIRROR_DRY_RUN=${F14_MIRROR_DRY_RUN:-0}
+      # signal: run the frozen rule and publish it; the f14-paper instance
+      # (strategy_f14 lane) does the trading. full: this service trades by
+      # itself, as before 2026-11-11 (stop the instance first).
+      - F14_MIRROR_ROLE=${F14_MIRROR_ROLE:-signal}
+      - F14_MIRROR_INSTANCE_ID=${F14_MIRROR_INSTANCE_ID:-f14-paper}
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 1G
+    # Lose this before the live broker under memory pressure.
+    oom_score_adj: 1000
+
+  tennis-worker:
+    # Prediction-only tennis forecasting (backend/tennis/worker.py). Reads public
+    # match listings, rankings and results with GET requests and writes only the
+    # Tennis* tables. No env_file on purpose: it is given no broker, venue or
+    # LLM credential, so it cannot trade. Idles unless TENNIS_WORKER_ENABLED=1;
+    # issues forecasts only when TENNIS_FORECASTS_ENABLED=1 as well.
+    # Runbook: docs/runbooks/tennis-forecasting.md
+    image: intellistock-backend
+    container_name: intellistock-tennis-worker
+    command: ["python", "-m", "tennis.worker"]
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - tennis_data:/data/tennis
+    environment:
+      - POSTGRES_HOST=postgres
+      - POSTGRES_PORT=5432
+      - POSTGRES_DB=${POSTGRES_DB:-IntelliStock}
+      - POSTGRES_USER=${POSTGRES_USER:-intellistock}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-}
+      - PG_DSN=${PG_DSN:-}
+      - TENNIS_WORKER_ENABLED=${TENNIS_WORKER_ENABLED:-0}
+      - TENNIS_FORECASTS_ENABLED=${TENNIS_FORECASTS_ENABLED:-0}
+      - TENNIS_CYCLE_SECONDS=${TENNIS_CYCLE_SECONDS:-300}
+    deploy:
+      resources:
+        limits:
+          cpus: "1"
+          memory: 2G
+    # Lose this before the live broker under memory pressure.
+    oom_score_adj: 1000
+
+  postgres:
+    build:
+      context: ./docker/postgres        # FROM postgres:17 + postgresql-17-partman
+    container_name: intellistock-postgres
+    command: >
+      postgres -c shared_buffers=1GB -c work_mem=16MB
+               -c maintenance_work_mem=256MB
+               -c shared_preload_libraries=pg_partman_bgw
+               -c pg_partman_bgw.dbname=${POSTGRES_DB:-IntelliStock}
+               -c pg_partman_bgw.interval=3600
+               -c default_toast_compression=lz4
+               -c max_connections=120
+               -c timezone=UTC
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-IntelliStock}
+      POSTGRES_USER: ${POSTGRES_USER:-intellistock}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      PG_OOM_ADJUST_FILE: /proc/self/oom_score_adj
+      PG_OOM_ADJUST_VALUE: "0"
+    # Required: the Docker default /dev/shm is 64MB and is NOT shared_buffers.
+    # Parallel scans fail with a confusing error without this.
+    shm_size: 1gb
+    # Unlike RethinkDB, Postgres is NOT exposed on 0.0.0.0 by default.
+    # Preserving the old default would export an authenticated database to the
+    # network by accident. An operator who needs Tailscale access sets
+    # POSTGRES_BIND_ADDR explicitly.
+    ports:
+      - "${POSTGRES_BIND_ADDR:-127.0.0.1}:5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "3"
+          memory: 4G          # shared_buffers=1GB is 25% of this
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-intellistock} -d ${POSTGRES_DB:-IntelliStock}"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+
+  rethinkdb:
+    image: rethinkdb:2.4
+    container_name: intellistock-rethinkdb
+    # --cache-size: MB for query cache (default is half of available); more = better throughput
+    command: rethinkdb --bind all -d /data --cache-size 2048
+    # RethinkDB runs unauthenticated, so the publish address decides who can
+    # read/write the whole database. The default is the host's loopback: the
+    # stack's own services reach it as rethinkdb:28015 on the Docker network,
+    # and from another machine it is an SSH tunnel away
+    # (ssh -L 28015:127.0.0.1:28015 <host>). A 0.0.0.0 publish was also
+    # reachable from every container on the host, the MCP server's included
+    # (MCP security review finding S-12). RETHINKDB_BIND_ADDR overrides it;
+    # any non-loopback address re-opens S-12, a tailnet address included.
+    ports:
+      - "${RETHINKDB_BIND_ADDR:-127.0.0.1}:28015:28015"   # Driver port
+      - "${RETHINKDB_BIND_ADDR:-127.0.0.1}:${RETHINKDB_WEB_PORT:-8080}:8080"   # Admin UI
+    volumes:
+      - rethinkdb_data:/data
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "3"
+          memory: 5G
+        reservations:
+          cpus: "2"
+          memory: 512M
+    # If RethinkDB still gets random SIGTERM: raise Docker Desktop memory/CPUs, or add oom_kill_disable: true (risky on shared hosts)
+    healthcheck:
+      # Driver port 28015: bash /dev/tcp works in Debian-based image
+      test: ["CMD", "bash", "-c", "echo > /dev/tcp/127.0.0.1/28015"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  nexus_cache:
+    name: ${NEXUS_CACHE_VOLUME_NAME:-intellistock_graph_nexus_cache}
+  discover_stocks_data:
+  rethinkdb_data:
+  postgres_data:
+  neo4j_data:
+  neo4j_logs:   # Neo4j log files; without this the image creates an anonymous volume for /logs
+  backtest_logs: # Full backtest log files; mounted to api + backtest-engine + ephemeral broker containers
+    name: backtest_logs  # Must match BACKTEST_LOG_VOLUME; no project prefix so Docker SDK can reference it directly
+  nexus_graph_logs: # Per-build log files from nexus_graph_engine; mounted on backend + api
+    name: nexus_graph_logs  # Must match NEXUS_GRAPH_LOG_VOLUME; plain name for Docker SDK
+  live_trading_logs: # Per-instance broker log files; mounted on backend + api + per-instance broker containers
+    name: live_trading_logs  # Must match LIVE_TRADING_LOG_VOLUME; plain name for Docker SDK
+  f14_mirror_data: # forward_mirror.py's yfinance/FRED cache
+  tennis_data: # tennis-worker's copy of the public match archive and season files
+  codex_auth: # OpenAI Codex CLI OAuth state (~/.codex/auth.json) — RW shared by api/backend/backtest-engine
+    name: codex_auth  # Plain name so spawned broker containers can mount it directly via Docker SDK
+  app_updates: # iOS over-the-air update builds (api service only)
+    name: intellistock_app_updates  # Plain name: a changed project slug must not orphan the builds
+  mcp_data: # The MCP server's auth store (mcp service only)
+    name: intellistock_mcp_data  # Plain name: a changed project slug must not orphan the enrolled sign-ins
+  mcp_secrets: # The MCP service token and TOTP key the api generated (api read-write, mcp read-only)
+    name: intellistock_mcp_secrets  # Plain name: a changed project slug must not orphan the TOTP key
+
+networks:
+  # The MCP server's link to the api: only api and mcp join it. The api's MCP
+  # port admits one address, 172.31.250.10 (MCP_ALLOWED_CIDR), which the mcp
+  # service pins. Docker does not keep a pinned address out of dynamic
+  # allocation, and every merge recreates the api, so ip_range confines every
+  # dynamic address (the api's included) to .128/25: nothing else can take .10
+  # and stop mcp from starting. The gateway, the host, is pinned to .1, outside
+  # MCP_ALLOWED_CIDR. The fixed name means a changed project slug cannot create
+  # a second network with an overlapping subnet.
+  #
+  # RESIDUAL RISK (accepted for now): mcp_net is an ordinary bridge, not
+  # internal, because an internal network cannot publish 127.0.0.1:8090 for
+  # tailscale serve. So the mcp container is not cut off from the rest of the
+  # host: through the gateway it reaches the internet and every host port
+  # published on 0.0.0.0. With this file's defaults that is backend 5000,
+  # discord-bot 8050, frontend 3000 and the public API. RethinkDB, Neo4j and
+  # Postgres are out of reach because they bind 127.0.0.1 by default
+  # (RETHINKDB_BIND_ADDR, NEO4J_BIND_ADDR, POSTGRES_BIND_ADDR); setting any of
+  # them to another address puts that database back in reach, a tailnet
+  # address included: the container can reach every host address.
+  # scripts/mcp_egress_firewall.sh --apply (DOCKER-USER and INPUT rules admitting new
+  # connections from 172.31.250.10 only to the api's :8012) closes the rest; it is a
+  # readiness item before the MCP server is served on a public address.
+  mcp_net:
+    name: intellistock_mcp_net
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24
+          ip_range: 172.31.250.128/25
+          gateway: 172.31.250.1

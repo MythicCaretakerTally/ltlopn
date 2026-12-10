@@ -1,0 +1,232 @@
+import Foundation
+import Testing
+@testable import IntelliStock
+
+/// Paper trading's words and numbers, as pure functions of the API's rows
+/// (the web page's `utils/tennisTrading.js`).
+struct TennisTradingFormatTests {
+    private func trade(_ fields: [String: JSON]) -> TennisTrade {
+        var base: [String: JSON] = [
+            "id": "trade:t1:f1", "a_name": "Alan Able", "b_name": "Bob Baker", "tournament": "Doha",
+            "decided_at": "2026-12-20T04:10:00Z", "action": "buy", "status": "open", "side": "b",
+            "price_cents": 42, "contracts": 71, "stake_cents": 2982, "fee_cents": 122, "edge": 0.0629,
+            "demo": ["status": "resting", "order_id": "o1"],
+        ]
+        for (k, v) in fields { base[k] = v }
+        return TennisTrade(json: .object(base))
+    }
+
+    private func instance(_ fields: [String: JSON]) -> TennisTradingInstance {
+        var base: [String: JSON] = [
+            "id": "t1", "name": "Underdogs", "running": true, "crashed": false, "preset": "underdog-value",
+            "account": ["id": "d1", "name": "Tennis demo"],
+            "summary": ["equity_cents": 100404, "pnl_cents": 404, "bets": 3, "settled": 2, "won": 1, "open": 1,
+                        "skipped": 4, "roi": 0.0526],
+        ]
+        for (k, v) in fields { base[k] = v }
+        return TennisTradingInstance(json: .object(base))
+    }
+
+    // MARK: Money
+
+    @Test func dollarsFromCentsWithASignOnlyWhenAsked() {
+        #expect(TennisTradingFormat.dollars(100404) == "$1,004.04")
+        #expect(TennisTradingFormat.dollars(123456789) == "$1,234,567.89")
+        #expect(TennisTradingFormat.dollars(5) == "$0.05")
+        #expect(TennisTradingFormat.dollars(3180, signed: true) == "+$31.80")
+        #expect(TennisTradingFormat.dollars(0, signed: true) == "$0.00")
+        #expect(TennisTradingFormat.dollars(nil) == "—")
+    }
+
+    /// A loss always carries the minus sign (U+2212), signed or not.
+    @Test func lossesUseTheMinusSign() {
+        #expect(TennisTradingFormat.dollars(-2776, signed: true) == "\u{2212}$27.76")
+        #expect(TennisTradingFormat.dollars(-2776) == "\u{2212}$27.76")
+    }
+
+    @Test func moneyTones() {
+        #expect(TennisMoneyTone(cents: 404) == .gain)
+        #expect(TennisMoneyTone(cents: -1) == .loss)
+        #expect(TennisMoneyTone(cents: 0) == .flat)
+        #expect(TennisMoneyTone(cents: nil) == .flat)
+    }
+
+    // MARK: Instance rows
+
+    @Test func anInstanceRowSummarisesOneInstance() throws {
+        let strategies = try TennisTradingFixtures.strategiesValue()
+        let row = TennisInstanceRow(instance([:]), strategies: strategies)
+        #expect(row == TennisInstanceRow(
+            id: "t1", name: "Underdogs", strategy: "Underdog value", status: .running, account: "Tennis demo",
+            value: "$1,004.04", profit: "+$4.04", profitTone: .gain, record: "1 won, 1 lost, 1 open", roi: "5.3%",
+            running: true
+        ))
+    }
+
+    @Test func aNewInstanceWithNoAccountIsPaperOnly() {
+        let row = TennisInstanceRow(instance([
+            "running": false, "preset": .null, "account": .null,
+            "summary": ["equity_cents": 100000, "pnl_cents": 0, "bets": 0, "settled": 0, "won": 0, "open": 0, "roi": .null],
+        ]), strategies: nil)
+        #expect(row.account == "Paper only")
+        #expect(row.record == "No bets yet")
+        #expect(row.strategy == "Custom")
+        #expect(row.status == .stopped)
+        #expect(row.profit == "$0.00")
+        #expect(row.profitTone == .flat)
+        #expect(row.roi == "—")
+        #expect(!row.running)
+    }
+
+    // MARK: Bets
+
+    /// The demo account's problem, for the hero; none when it has none.
+    @Test func theHeroSaysWhenTheDemoAccountHasAProblem() {
+        #expect(TennisTradingFormat.problemNote(instance([:])) == nil)
+        #expect(TennisTradingFormat.problemNote(instance(["health": ["error": "demo login failed"]])) == "Demo account problem: demo login failed")
+    }
+
+    @Test func aPresetTheServerNoLongerListsReadsAsCustom() throws {
+        let row = TennisInstanceRow(instance(["preset": "retired"]), strategies: try TennisTradingFixtures.strategiesValue())
+        #expect(row.strategy == "Custom")
+    }
+
+    @Test func aLossIsRed() {
+        let row = TennisInstanceRow(instance(["summary": ["equity_cents": 97224, "pnl_cents": -2776, "bets": 1, "settled": 1, "won": 0, "open": 0]]), strategies: nil)
+        #expect(row.profit == "\u{2212}$27.76")
+        #expect(row.profitTone == .loss)
+        #expect(row.record == "0 won, 1 lost, 0 open")
+    }
+
+    @Test func crashedOutranksRunning() {
+        #expect(TennisInstanceStatus(instance(["crashed": true, "running": true])) == .crashed)
+        #expect(TennisInstanceStatus(instance(["crashed": false, "running": true])) == .running)
+        #expect(TennisInstanceStatus(instance(["crashed": false, "running": false])) == .stopped)
+    }
+
+    @Test func statusWordsAndDots() {
+        #expect(TennisInstanceStatus.running.label == "Running")
+        #expect(TennisInstanceStatus.running.tone == .live)
+        #expect(TennisInstanceStatus.stopped.label == "Stopped")
+        #expect(TennisInstanceStatus.stopped.tone == .off)
+        #expect(TennisInstanceStatus.crashed.label == "Crashed")
+        #expect(TennisInstanceStatus.crashed.tone == .error)
+    }
+
+    // MARK: Bet and skip rows
+
+    @Test func aBetOnPlayerANamesA() {
+        #expect(TennisBetDisplay(trade(["side": "a"])).backed == "Alan Able")
+        #expect(TennisBetDisplay(trade(["side": "b"])).backed == "Bob Baker")
+    }
+
+    @Test func settledBetsSayHowMuchOfTheDemoOrderFilled() {
+        let won = TennisBetDisplay(trade(["status": "settled", "won": true, "pnl_cents": 3996,
+                                          "demo": ["status": "resting", "closed": true, "filled": 30]]))
+        #expect(won.pnl == TennisSigned(text: "+$39.96", tone: .gain))
+        #expect(won.demo == "Filled 30 of 71")
+
+        let lost = TennisBetDisplay(trade(["status": "settled", "won": false, "pnl_cents": -3104,
+                                           "demo": ["status": "rejected", "error": "x"]]))
+        #expect(lost.pnl == TennisSigned(text: "\u{2212}$31.04", tone: .loss))
+        #expect(lost.demo == "Order refused")
+    }
+
+    @Test func aPaperOnlyBetSaysSo() {
+        #expect(TennisBetDisplay(trade(["status": "void", "demo": ["status": "no_account"]])).demo == "Paper only")
+    }
+
+    @Test func missingNamesAndNumbersFallBack() {
+        let skip = TennisSkipDisplay(TennisTrade(json: ["id": "x", "action": "skip", "reason": "mystery"]))
+        #expect(skip.match == "Player A v Player B")
+        #expect(skip.place == "—")
+        #expect(skip.edge == TennisSigned(text: "—", tone: .flat))
+        #expect(skip.reason == "Mystery")
+        #expect(skip.wouldBack == nil)
+    }
+
+    @Test(arguments: [
+        ("no_edge", "the price was too close to the model"),
+        ("outside_strategy", "outside this strategy's rules"),
+        ("no_price", "no usable Kalshi price before the start"),
+        ("too_small", "the stake would not buy one contract"),
+        ("no_forecast", "no forecast was issued"),
+        ("mystery", "mystery"),
+    ])
+    func skipReasonsInPlainWords(reason: String, text: String) {
+        #expect(TennisTradingFormat.skipReason(reason) == text)
+        #expect(TennisSkipDisplay(trade(["action": "skip", "reason": .string(reason)])).reason
+            == text.prefix(1).uppercased() + text.dropFirst())
+    }
+
+    @Test(arguments: [
+        ("no_account", "Paper only"),
+        ("pending", "Sending"),
+        ("rejected", "Order refused"),
+        ("resting", "Order resting"),
+        ("executed", "Order filled"),
+        ("filled", "Order filled"),
+        ("canceled", "Order cancelled"),
+        ("expired", "Order expired"),
+    ])
+    func demoExchangeWords(status: String, text: String) {
+        #expect(TennisBetDisplay(trade(["demo": ["status": .string(status)]])).demo == text)
+    }
+
+    @Test func aClosedOrderSaysHowMuchFilledUnlessRefused() {
+        #expect(TennisBetDisplay(trade(["demo": ["status": "canceled", "closed": true]])).demo == "Filled 0 of 71")
+        #expect(TennisBetDisplay(trade(["demo": ["status": "rejected", "closed": true]])).demo == "Order refused")
+        #expect(TennisBetDisplay(trade(["demo": .null])).demo == nil)
+        #expect(TennisBetDisplay(trade(["demo": [:]])).demo == nil)
+    }
+
+    @Test func theAccountLineNamesTheDemoAccount() {
+        #expect(TennisTradingFormat.accountLine(TennisTradingAccount(id: "d1", name: "Tennis demo")) == "Demo account: Tennis demo")
+        #expect(TennisTradingFormat.accountLine(nil) == "Paper only")
+        #expect(TennisTradingFormat.deleteTitle("Underdogs") == "Delete Underdogs?")
+        #expect(TennisTradingFormat.deleteBody == "Its bets stay in the record but the instance is removed")
+    }
+
+    // MARK: Demo accounts
+
+    @Test func onlyKalshiDemoAccountsCanBeLinked() {
+        let accounts = [
+            BrokerageAccount(id: "a", accountName: "Tennis demo", brokerageType: "kalshi", status: "active", kalshiEnvironment: "demo"),
+            BrokerageAccount(id: "b", accountName: "Real money", brokerageType: "kalshi", status: "active", kalshiEnvironment: "live"),
+            BrokerageAccount(id: "c", accountName: "Paper Test", brokerageType: "alpaca", status: "active", alpacaPaper: true),
+            BrokerageAccount(id: "d", accountName: "", brokerageType: "kalshi", status: "active", kalshiEnvironment: "demo"),
+        ]
+        #expect(TennisDemoAccount.demoOnly(accounts) == [
+            TennisDemoAccount(id: "a", name: "Tennis demo"),
+            TennisDemoAccount(id: "d", name: "d"),
+        ])
+    }
+
+    // MARK: Bet on
+
+    @Test func betOnChoices() {
+        #expect(TennisBetSide.allCases.map(\.rawValue) == ["any", "favorite", "underdog"])
+        #expect(TennisBetSide.allCases.map(\.label) == ["Either player", "The model's favourite only", "The model's underdog only"])
+    }
+
+    // MARK: Sentences
+
+    @Test func fixedSentences() {
+        #expect(TennisTradingFormat.explainer == "Each instance bets on the forecasts by its own strategy, with paper money at the real Kalshi price. Orders only ever go to Kalshi's demo exchange")
+        #expect(TennisTradingFormat.emptyList == "No tennis instances yet. Create one, pick a strategy and start it")
+        #expect(TennisTradingFormat.emptyBook == "Nothing decided yet. A running instance decides each match once a Kalshi price is captured, in the seven hours before it starts")
+    }
+
+    /// No em dashes, emoji or exclamation marks in any sentence the feature shows.
+    @Test func theWordingFollowsTheHouseStyle() {
+        let sentences = [
+            TennisTradingFormat.explainer, TennisTradingFormat.emptyList, TennisTradingFormat.emptyBook,
+            TennisTradingFormat.bookNote, TennisTradingFormat.noDemoAccounts,
+        ] + TennisBetSide.allCases.map(\.label)
+        for s in sentences {
+            #expect(!s.contains("—"), "\(s)")
+            #expect(!s.contains("!"), "\(s)")
+            #expect(s.unicodeScalars.allSatisfy { !$0.properties.isEmojiPresentation }, "\(s)")
+        }
+    }
+}
