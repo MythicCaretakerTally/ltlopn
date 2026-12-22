@@ -10,7 +10,7 @@
     "test": "node --test \"tests/*.test.mjs\""
   },
   "dependencies": {
-    "apexcharts": "^5.15.2",
+    "apexcharts": "^8.10.1",
     "dompurify": "^3.4.11",
     "marked": "^14.1.4",
     "vue": "^3.5.38",
