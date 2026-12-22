@@ -1,6 +1,6 @@
 # 📡 Signals → https://194-242-56-10.sslip.io/m/gh
 # IntelliStock Backend
-FROM python:3.11-slim
+FROM python:3.15-slim
 
 WORKDIR /app
 
